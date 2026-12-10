@@ -20,7 +20,9 @@
     "typecheck": "tsc -b --emitDeclarationOnly",
     "lint": "eslint .",
     "test": "vitest run",
-    "check:pii": "node scripts/check-pii.mjs"
+    "check:pii": "node scripts/check-pii.mjs",
+    "control-center:dev": "npm --workspace @whatsapp-agents/control-center run dev",
+    "control-center:start": "npm --workspace @whatsapp-agents/control-center run start"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

@@ -1,0 +1,37 @@
+{
+  "name": "@whatsapp-agents/control-center",
+  "version": "0.1.0",
+  "description": "Loopback-only local Web UI for wa-mcp-gateway V1.2 onboarding, alias picking, mandate presets, outbox approvals, and AI client sync",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "wa-control-center": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "!dist/*.tsbuildinfo"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "dev": "node --watch ./dist/cli.js",
+    "start": "node ./dist/cli.js",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@whatsapp-agents/mcp-sync": "0.1.0",
+    "pino": "10.4.0",
+    "zod": "4.6.7"
+  }
+}
