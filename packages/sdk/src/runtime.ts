@@ -77,6 +77,7 @@ export interface AgentRuntimeMcpConfig {
   readonly version?: string;
   readonly listenHost?: string;
   readonly listenPort: number;
+  readonly allowContainerBind?: boolean;
   readonly mcpPath?: string;
   readonly allowedHosts?: readonly string[];
   readonly extraAllowedHosts?: readonly string[];
@@ -315,6 +316,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
         ...(options.mcp.version !== undefined ? { version: options.mcp.version } : {}),
         ...(options.mcp.listenHost !== undefined ? { listenHost: options.mcp.listenHost } : {}),
         listenPort: options.mcp.listenPort,
+        ...(options.mcp.allowContainerBind !== undefined
+          ? { allowContainerBind: options.mcp.allowContainerBind }
+          : {}),
         ...(options.mcp.mcpPath !== undefined ? { mcpPath: options.mcp.mcpPath } : {}),
         ...(options.mcp.allowedHosts !== undefined
           ? { allowedHosts: options.mcp.allowedHosts }
