@@ -33,9 +33,17 @@ export const DESKTOP_TRADEOFF_WARNINGS: readonly DesktopTradeoffWarning[] = Obje
   }),
 ]);
 
+export const MANDATE_ACTIONS = [
+  'send:text',
+  'send:media',
+  'send:menu',
+  'media:download',
+] as const;
+export type MandateAction = (typeof MANDATE_ACTIONS)[number];
+
 export interface MandateRateLimit {
-  readonly maxMessages: number;
-  readonly windowSeconds: number;
+  readonly count: number;
+  readonly periodSeconds: number;
 }
 
 export interface MandatePresetDefinition {
@@ -44,9 +52,11 @@ export interface MandatePresetDefinition {
   readonly recommendedAccountRole: 'bot' | 'personal';
   readonly summary: string;
   readonly defaults: {
+    readonly actions: readonly MandateAction[];
     readonly ttlMinutes: number;
     readonly minTtlMinutes: number;
     readonly maxTtlMinutes: number;
+    readonly budgetTotal: number;
     readonly maxMessages: number;
     readonly minMessages: number;
     readonly maxMessagesAllowed: number;
@@ -70,15 +80,17 @@ export function getMandatePresets(): readonly MandatePresetDefinition[] {
       summary:
         'Group-allowlist and recurring digest mandate on a dedicated bot account. Recommended for automated notifications, savings digests, and control-group summaries.',
       defaults: {
+        actions: ['send:text'],
         ttlMinutes: 43_200, // 30 days
         minTtlMinutes: 60,
         maxTtlMinutes: 129_600, // 90 days
+        budgetTotal: 120,
         maxMessages: 120,
         minMessages: 1,
         maxMessagesAllowed: 1_000,
         rateLimit: {
-          maxMessages: 10,
-          windowSeconds: 3_600,
+          count: 10,
+          periodSeconds: 3_600,
         },
         approvalMode: 'auto',
         allowMultiAliasPersonal: false,
@@ -93,15 +105,17 @@ export function getMandatePresets(): readonly MandatePresetDefinition[] {
       summary:
         'Single-target provider negotiation on a personal account with bounded TTL (2–4 hours, default 3h), message budget (20–30, default 25), human-pacing rolling rate limit (5 msgs / 10 min), and owner approval required.',
       defaults: {
+        actions: ['send:text', 'send:menu'],
         ttlMinutes: 180, // 3 hours
         minTtlMinutes: 120, // 2 hours
         maxTtlMinutes: 240, // 4 hours
+        budgetTotal: 25,
         maxMessages: 25,
         minMessages: 20,
         maxMessagesAllowed: 30,
         rateLimit: {
-          maxMessages: 5,
-          windowSeconds: 600,
+          count: 5,
+          periodSeconds: 600,
         },
         approvalMode: 'required',
         allowMultiAliasPersonal: false,
@@ -112,20 +126,31 @@ export function getMandatePresets(): readonly MandatePresetDefinition[] {
   ]);
 }
 
+const MandateRateLimitInputSchema = z.union([
+  z.strictObject({
+    count: z.number().int().min(1),
+    periodSeconds: z.number().int().min(10),
+  }),
+  z.strictObject({
+    maxMessages: z.number().int().min(1),
+    windowSeconds: z.number().int().min(10),
+  }),
+]);
+
 export const CreateMandatePresetInputSchema = z.object({
   preset: z.enum(MANDATE_PRESET_IDS),
   accountId: z.string().min(1),
+  tokenIds: z.array(z.string().min(1)).min(1),
   aliasIds: z.array(z.string().min(1)).min(1),
+  actions: z.array(z.enum(MANDATE_ACTIONS)).min(1).optional(),
   ttlMinutes: z.number().int().positive().optional(),
+  expiresAt: z.string().min(1).optional(),
+  budgetTotal: z.number().int().min(0).optional(),
   maxMessages: z.number().int().positive().optional(),
-  rateLimit: z
-    .object({
-      maxMessages: z.number().int().positive(),
-      windowSeconds: z.number().int().positive(),
-    })
-    .optional(),
+  rateLimit: MandateRateLimitInputSchema.optional(),
   approvalMode: z.enum(['required', 'auto']).optional(),
   allowMultiAliasPersonal: z.boolean().optional(),
+  allowUnthrottledPersonal: z.boolean().optional(),
   reason: z.string().min(1).max(280).optional(),
   stepUp: z.unknown(),
 });
@@ -150,8 +175,14 @@ export function buildMandatePayloadFromPreset(
   }
 
   const ttlMinutes = input.ttlMinutes ?? spec.defaults.ttlMinutes;
-  const maxMessages = input.maxMessages ?? spec.defaults.maxMessages;
-  const rateLimit = input.rateLimit ?? spec.defaults.rateLimit;
+  const budgetTotal = input.budgetTotal ?? input.maxMessages ?? spec.defaults.budgetTotal;
+  const actions = input.actions ?? [...spec.defaults.actions];
+  const rateLimit: MandateRateLimit =
+    input.rateLimit === undefined
+      ? { count: spec.defaults.rateLimit.count, periodSeconds: spec.defaults.rateLimit.periodSeconds }
+      : 'count' in input.rateLimit
+        ? { count: input.rateLimit.count, periodSeconds: input.rateLimit.periodSeconds }
+        : { count: input.rateLimit.maxMessages, periodSeconds: input.rateLimit.windowSeconds };
   const approvalMode = input.approvalMode ?? spec.defaults.approvalMode;
   const allowMultiAliasPersonal = input.allowMultiAliasPersonal ?? false;
 
@@ -163,10 +194,10 @@ export function buildMandatePayloadFromPreset(
     );
   }
 
-  if (maxMessages < spec.defaults.minMessages || maxMessages > spec.defaults.maxMessagesAllowed) {
+  if (budgetTotal < spec.defaults.minMessages || budgetTotal > spec.defaults.maxMessagesAllowed) {
     throw new ControlCenterError(
       'ERR_VALIDATION',
-      `Preset '${spec.id}' requires maxMessages between ${spec.defaults.minMessages} and ${spec.defaults.maxMessagesAllowed} (got ${maxMessages})`,
+      `Preset '${spec.id}' requires budgetTotal between ${spec.defaults.minMessages} and ${spec.defaults.maxMessagesAllowed} (got ${budgetTotal})`,
       { statusCode: 400 },
     );
   }
@@ -179,34 +210,61 @@ export function buildMandatePayloadFromPreset(
         { statusCode: 400 },
       );
     }
-    if (rateLimit.maxMessages > 10 || rateLimit.windowSeconds < 300) {
+    if (rateLimit.count > 10 || rateLimit.periodSeconds < 300) {
       throw new ControlCenterError(
         'ERR_POLICY_DENIED',
-        'Personal Negotiation Mandate enforces human-pacing rolling limits (maxMessages <= 10 and windowSeconds >= 300).',
+        'Personal Negotiation Mandate enforces human-pacing rolling limits (count <= 10 and periodSeconds >= 300).',
         { statusCode: 400 },
       );
     }
   }
 
-  const expiresAt = new Date(Date.now() + ttlMinutes * 60_000).toISOString();
+  let expiresAt: string;
+  if (input.expiresAt !== undefined) {
+    const parsedExpiresAtMs = Date.parse(input.expiresAt);
+    if (!Number.isFinite(parsedExpiresAtMs)) {
+      throw new ControlCenterError(
+        'ERR_VALIDATION',
+        `Invalid expiresAt timestamp '${input.expiresAt}'`,
+        { statusCode: 400 },
+      );
+    }
+    const nowMs = Date.now();
+    const minWindowMinutes = spec.defaults.minTtlMinutes - 1;
+    const maxWindowMinutes = spec.defaults.maxTtlMinutes + 1;
+    const minAllowedMs = nowMs + minWindowMinutes * 60_000;
+    const maxAllowedMs = nowMs + maxWindowMinutes * 60_000;
+    if (parsedExpiresAtMs < minAllowedMs || parsedExpiresAtMs > maxAllowedMs) {
+      throw new ControlCenterError(
+        'ERR_VALIDATION',
+        `Preset '${spec.id}' requires expiresAt within [${minWindowMinutes}, ${maxWindowMinutes}] minutes from now`,
+        { statusCode: 400 },
+      );
+    }
+    expiresAt = input.expiresAt;
+  } else {
+    expiresAt = new Date(Date.now() + ttlMinutes * 60_000).toISOString();
+  }
 
   return {
     preset: spec.id,
     riskNotice: spec.riskNotice,
     bridgePayload: {
       accountId: input.accountId,
+      tokenIds: input.tokenIds,
       aliasIds: input.aliasIds,
-      ttlMinutes,
+      actions,
+      budgetTotal,
       expiresAt,
-      maxMessages,
-      rateLimit,
       approvalMode,
+      rateLimit: {
+        count: rateLimit.count,
+        periodSeconds: rateLimit.periodSeconds,
+      },
       allowMultiAliasPersonal,
-      reason:
-        input.reason ??
-        (spec.id === 'personal-negotiation'
-          ? 'Bounded personal provider negotiation'
-          : 'Dedicated bot control/savings group notifications'),
+      ...(input.allowUnthrottledPersonal !== undefined
+        ? { allowUnthrottledPersonal: input.allowUnthrottledPersonal }
+        : {}),
       stepUp: input.stepUp,
     },
   };

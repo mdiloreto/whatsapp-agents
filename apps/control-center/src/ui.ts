@@ -419,6 +419,10 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
               <input id="mandate-account-id" type="text" placeholder="acc_..." />
             </div>
             <div>
+              <label for="mandate-token-id">Agent Token ID(s)</label>
+              <input id="mandate-token-id" type="text" placeholder="tok_... (comma-separated)" />
+            </div>
+            <div>
               <label for="mandate-alias-id">Target Alias ID</label>
               <input id="mandate-alias-id" type="text" placeholder="alias_..." />
             </div>
@@ -634,19 +638,23 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
           badge.textContent = (acc.role || 'bot').toUpperCase();
           item.appendChild(badge);
           const title = document.createElement('strong');
-          title.textContent = (acc.label || acc.name || acc.id) + ' (' + acc.id + ')';
+          title.textContent = (acc.displayName || acc.label || acc.name || acc.id) + ' (' + acc.id + ')';
           item.appendChild(title);
           container.appendChild(item);
         }
       }
 
       el('btn-create-account').addEventListener('click', async () => {
-        const res = await api('POST', '/api/accounts', {
-          label: el('account-label').value,
-          role: el('account-role').value,
-        });
-        if (res.data && res.data.id) {
-          el('link-account-id').value = res.data.id;
+        const displayName = el('account-label').value.trim();
+        const payload = { role: el('account-role').value };
+        if (displayName) {
+          payload.displayName = displayName;
+        }
+        const res = await api('POST', '/api/accounts', payload);
+        const createdId =
+          (res.data && res.data.id) || (res.data && res.data.account && res.data.account.id);
+        if (createdId) {
+          el('link-account-id').value = createdId;
         }
         await refreshAccounts();
       });
@@ -783,7 +791,7 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
         const banner = el('mandate-risk-banner');
         if (!spec) return;
         el('mandate-ttl').value = String(spec.defaults.ttlMinutes);
-        el('mandate-budget').value = String(spec.defaults.maxMessages);
+        el('mandate-budget').value = String(spec.defaults.budgetTotal ?? spec.defaults.maxMessages);
         el('mandate-approval').value = spec.defaults.approvalMode;
         if (spec.riskNotice) {
           banner.style.display = 'block';
@@ -797,12 +805,21 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
 
       el('btn-create-mandate').addEventListener('click', async () => {
         const stepUpInput = el('mandate-stepup');
+        const tokenIds = el('mandate-token-id').value
+          .split(',')
+          .map((value) => value.trim())
+          .filter(Boolean);
+        const aliasIds = el('mandate-alias-id').value
+          .split(',')
+          .map((value) => value.trim())
+          .filter(Boolean);
         const res = await api('POST', '/api/mandates', {
           preset: el('mandate-preset').value,
           accountId: el('mandate-account-id').value.trim(),
-          aliasIds: [el('mandate-alias-id').value.trim()],
+          tokenIds,
+          aliasIds,
           ttlMinutes: Number(el('mandate-ttl').value),
-          maxMessages: Number(el('mandate-budget').value),
+          budgetTotal: Number(el('mandate-budget').value),
           approvalMode: el('mandate-approval').value,
           stepUp: { code: stepUpInput.value },
         });

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { PlatformEnv } from '@whatsapp-agents/mcp-sync';
@@ -62,16 +63,41 @@ const PairRequestSchema = z.object({
   pairingSecret: z.string().min(1),
 });
 
+const ACCOUNT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
+
 const CreateAccountRequestSchema = z.object({
-  label: z.string().min(1).optional(),
-  name: z.string().min(1).optional(),
+  id: z.string().trim().min(1).max(128).regex(ACCOUNT_ID_PATTERN).optional(),
+  displayName: z.string().trim().min(1).max(128).optional(),
+  label: z.string().trim().min(1).max(128).optional(),
+  name: z.string().trim().min(1).max(128).optional(),
   role: z.enum(['bot', 'personal']).default('bot'),
+  slotId: z.string().trim().min(1).optional(),
+  pnJid: z.string().min(1).nullable().optional(),
+  lidJid: z.string().min(1).nullable().optional(),
 });
 
 const PatchAccountRequestSchema = z.object({
-  label: z.string().min(1).optional(),
+  displayName: z.string().trim().min(1).max(128).optional(),
+  label: z.string().trim().min(1).max(128).optional(),
   role: z.enum(['bot', 'personal']).optional(),
+  readMode: z.enum(['allowlist_only', 'auto_alias_dm', 'auto_alias_all']).optional(),
+  allowUnresolvedLidAutoAlias: z.boolean().optional(),
+  purgeAutoAliases: z.boolean().optional(),
+  stepUp: z.unknown().optional(),
 });
+
+function slugifyAccountId(value: string | undefined): string | undefined {
+  if (!value) {
+    return undefined;
+  }
+  const slug = value
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .slice(0, 128)
+    .replace(/[-_]+$/, '');
+  return slug.length > 0 && ACCOUNT_ID_PATTERN.test(slug) ? slug : undefined;
+}
 
 const GroupSetupRequestSchema = z.object({
   accountId: z.string().min(1),
@@ -421,7 +447,19 @@ export function createControlCenterServer(
           { statusCode: 400 },
         );
       }
-      const result = await bridgeClient.createAccount(parsed.data);
+      const displayName = parsed.data.displayName ?? parsed.data.label ?? parsed.data.name;
+      const id =
+        parsed.data.id ??
+        slugifyAccountId(displayName) ??
+        `acc-${parsed.data.role}-${crypto.randomBytes(4).toString('hex')}`;
+      const result = await bridgeClient.createAccount({
+        id,
+        ...(displayName !== undefined ? { displayName } : {}),
+        role: parsed.data.role,
+        ...(parsed.data.slotId !== undefined ? { slotId: parsed.data.slotId } : {}),
+        ...(parsed.data.pnJid !== undefined ? { pnJid: parsed.data.pnJid } : {}),
+        ...(parsed.data.lidJid !== undefined ? { lidJid: parsed.data.lidJid } : {}),
+      });
       sendJson(res, result.status, result.body);
       return;
     }
@@ -436,7 +474,19 @@ export function createControlCenterServer(
           statusCode: 400,
         });
       }
-      const result = await bridgeClient.patchAccount(accountId, parsed.data);
+      const displayName = parsed.data.displayName ?? parsed.data.label;
+      const result = await bridgeClient.patchAccount(accountId, {
+        ...(displayName !== undefined ? { displayName } : {}),
+        ...(parsed.data.role !== undefined ? { role: parsed.data.role } : {}),
+        ...(parsed.data.readMode !== undefined ? { readMode: parsed.data.readMode } : {}),
+        ...(parsed.data.allowUnresolvedLidAutoAlias !== undefined
+          ? { allowUnresolvedLidAutoAlias: parsed.data.allowUnresolvedLidAutoAlias }
+          : {}),
+        ...(parsed.data.purgeAutoAliases !== undefined
+          ? { purgeAutoAliases: parsed.data.purgeAutoAliases }
+          : {}),
+        ...(parsed.data.stepUp !== undefined ? { stepUp: parsed.data.stepUp } : {}),
+      });
       sendJson(res, result.status, result.body);
       return;
     }
@@ -573,7 +623,7 @@ export function createControlCenterServer(
           name: parsed.data.tokenName ?? `${parsed.data.alias}-proactive`,
           accountIds: [parsed.data.accountId],
           scopes,
-          readAliasIds: [],
+          readAliasIds: null,
           stepUp: parsed.data.stepUp,
         });
         if (tokenRes.status >= 400) {

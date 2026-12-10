@@ -4,10 +4,64 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import {
+  buildMandatePayloadFromPreset,
   createControlCenterServer,
+  CreateMandatePresetInputSchema,
   type ControlCenterServerHandle,
 } from '../src/index.js';
+
+const StrictOwnerAccountAddBodySchema = z.strictObject({
+  id: z.string().min(1).max(128),
+  displayName: z.string().min(1).max(128).optional(),
+  role: z.enum(['bot', 'personal']).optional(),
+  slotId: z.string().min(1).optional(),
+  pnJid: z.string().min(1).nullable().optional(),
+  lidJid: z.string().min(1).nullable().optional(),
+});
+
+const StrictOwnerAccountUpdateBodySchema = z.strictObject({
+  displayName: z.string().min(1).max(128).optional(),
+  role: z.enum(['bot', 'personal']).optional(),
+  readMode: z.enum(['allowlist_only', 'auto_alias_dm', 'auto_alias_all']).optional(),
+  allowUnresolvedLidAutoAlias: z.boolean().optional(),
+  purgeAutoAliases: z.boolean().optional(),
+  stepUp: z.unknown().optional(),
+});
+
+const StrictOwnerTokenIssueBodySchema = z.strictObject({
+  name: z.string().min(1).max(128),
+  accountIds: z.array(z.string().min(1)),
+  scopes: z.array(z.string().min(1)).min(1),
+  expiresAt: z.string().min(1).nullable().optional(),
+  readAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
+  identityAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
+  replacesTokenId: z.string().min(1).optional(),
+  permissionTier: z.string().min(1).nullable().optional(),
+  revealTokens: z.boolean().optional(),
+  stepUp: z.unknown().optional(),
+});
+
+const StrictOwnerMandateCreateBodySchema = z.strictObject({
+  accountId: z.string().min(1),
+  tokenIds: z.array(z.string().min(1)).min(1),
+  aliasIds: z.array(z.string().min(1)).min(1),
+  actions: z.array(z.enum(['send:text', 'send:media', 'send:menu', 'media:download'])).min(1),
+  budgetTotal: z.number().int().min(0),
+  expiresAt: z.string().min(1),
+  approvalMode: z.enum(['required', 'auto']).optional(),
+  rateLimit: z
+    .strictObject({
+      count: z.number().int().min(1),
+      periodSeconds: z.number().int().min(10),
+    })
+    .nullable()
+    .optional(),
+  allowMultiAliasPersonal: z.boolean().optional(),
+  allowUnthrottledPersonal: z.boolean().optional(),
+  stepUp: z.unknown().optional(),
+});
 
 interface RecordedBridgeCall {
   readonly method: string;
@@ -47,7 +101,12 @@ describe('Control Center End-to-End Workflows', () => {
   }> {
     const calls: RecordedBridgeCall[] = [];
     let currentSecret = 'obs_mock_session_v1';
-    const accounts: { id: string; label: string; role: 'bot' | 'personal' }[] = [];
+    const accounts: {
+      id: string;
+      displayName: string;
+      role: 'bot' | 'personal';
+      readMode?: string;
+    }[] = [];
 
     const server = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -127,15 +186,60 @@ describe('Control Center End-to-End Workflows', () => {
         }
 
         if (method === 'POST' && url === '/owner/accounts') {
-          const role = body.role === 'personal' ? 'personal' : 'bot';
+          const parsedAccount = StrictOwnerAccountAddBodySchema.safeParse(body);
+          if (!parsedAccount.success) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                code: 'ERR_VALIDATION',
+                error: parsedAccount.error.message,
+              }),
+            );
+            return;
+          }
+          const role = parsedAccount.data.role === 'personal' ? 'personal' : 'bot';
           const created = {
-            id: `acc_${role}_${accounts.length + 1}`,
-            label: typeof body.label === 'string' ? body.label : 'Account',
+            id: parsedAccount.data.id,
+            displayName: parsedAccount.data.displayName ?? parsedAccount.data.id,
             role,
           };
           accounts.push(created);
           res.writeHead(201, { 'content-type': 'application/json' });
           res.end(JSON.stringify(created));
+          return;
+        }
+
+        const patchAccountMatch = /^\/owner\/accounts\/([^/]+)$/.exec(url);
+        if (method === 'PATCH' && patchAccountMatch?.[1]) {
+          const parsedPatch = StrictOwnerAccountUpdateBodySchema.safeParse(body);
+          if (!parsedPatch.success) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                code: 'ERR_VALIDATION',
+                error: parsedPatch.error.message,
+              }),
+            );
+            return;
+          }
+          const targetId = decodeURIComponent(patchAccountMatch[1]);
+          const existing = accounts.find((acc) => acc.id === targetId);
+          if (!existing) {
+            res.writeHead(404, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Account not found' }));
+            return;
+          }
+          if (parsedPatch.data.displayName !== undefined) {
+            existing.displayName = parsedPatch.data.displayName;
+          }
+          if (parsedPatch.data.role !== undefined) {
+            existing.role = parsedPatch.data.role;
+          }
+          if (parsedPatch.data.readMode !== undefined) {
+            existing.readMode = parsedPatch.data.readMode;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ account: existing }));
           return;
         }
 
@@ -196,12 +300,24 @@ describe('Control Center End-to-End Workflows', () => {
         }
 
         if (method === 'POST' && url === '/owner/tokens') {
+          const parsedToken = StrictOwnerTokenIssueBodySchema.safeParse(body);
+          if (!parsedToken.success) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                code: 'ERR_VALIDATION',
+                error: parsedToken.error.message,
+              }),
+            );
+            return;
+          }
           res.writeHead(201, { 'content-type': 'application/json' });
           res.end(
             JSON.stringify({
               tokenId: 'tok_proactive_1',
-              name: body.name,
-              scopes: body.scopes,
+              name: parsedToken.data.name,
+              scopes: parsedToken.data.scopes,
+              readAliasIds: parsedToken.data.readAliasIds ?? null,
               token: 'wat_one_time_proactive_display',
             }),
           );
@@ -209,19 +325,33 @@ describe('Control Center End-to-End Workflows', () => {
         }
 
         if (method === 'POST' && url === '/owner/mandates') {
+          const parsedMandate = StrictOwnerMandateCreateBodySchema.safeParse(body);
+          if (!parsedMandate.success) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                code: 'ERR_VALIDATION',
+                error: parsedMandate.error.message,
+              }),
+            );
+            return;
+          }
           res.writeHead(201, { 'content-type': 'application/json' });
           res.end(
             JSON.stringify({
               mandate: {
                 id: 'mnd_1',
-                accountId: body.accountId,
-                aliasIds: body.aliasIds,
-                maxMessages: body.maxMessages,
-                rateLimit: body.rateLimit,
-                approvalMode: body.approvalMode,
+                accountId: parsedMandate.data.accountId,
+                tokenIds: parsedMandate.data.tokenIds,
+                aliasIds: parsedMandate.data.aliasIds,
+                actions: parsedMandate.data.actions,
+                budgetTotal: parsedMandate.data.budgetTotal,
+                expiresAt: parsedMandate.data.expiresAt,
+                rateLimit: parsedMandate.data.rateLimit,
+                approvalMode: parsedMandate.data.approvalMode,
               },
               warnings:
-                body.allowMultiAliasPersonal === false
+                parsedMandate.data.allowMultiAliasPersonal === false
                   ? ['single_alias_personal_enforced']
                   : [],
             }),
@@ -439,14 +569,50 @@ describe('Control Center End-to-End Workflows', () => {
     expect(rotateRes.status).toBe(200);
     expect(rotateRes.json.paired).toBe(true);
 
-    // 2. Accounts (bot & personal) + Live QR NDJSON stream proxy
+    // 2. Accounts (bot & personal) + PATCH + Live QR NDJSON stream proxy
     const botAcc = await api('POST', '/api/accounts', { label: 'Savings Bot', role: 'bot' });
     expect(botAcc.status).toBe(201);
     const botAccountId = String(botAcc.json.id);
+    expect(botAccountId).toBe('savings-bot');
 
-    const personalAcc = await api('POST', '/api/accounts', { label: 'Primary Personal', role: 'personal' });
+    const botCreateBridgeCall = bridge.calls.find(
+      (c) => c.method === 'POST' && c.url === '/owner/accounts',
+    );
+    expect(botCreateBridgeCall?.body).toEqual({
+      id: 'savings-bot',
+      displayName: 'Savings Bot',
+      role: 'bot',
+    });
+    expect(botCreateBridgeCall?.body).not.toHaveProperty('label');
+    expect(botCreateBridgeCall?.body).not.toHaveProperty('name');
+
+    const personalAcc = await api('POST', '/api/accounts', {
+      label: 'Primary Personal',
+      role: 'personal',
+    });
     expect(personalAcc.status).toBe(201);
     const personalAccountId = String(personalAcc.json.id);
+    expect(personalAccountId).toBe('primary-personal');
+
+    const unnamedAcc = await api('POST', '/api/accounts', { role: 'bot' });
+    expect(unnamedAcc.status).toBe(201);
+    expect(String(unnamedAcc.json.id)).toMatch(/^acc-bot-[a-f0-9]+$/);
+
+    const patchBotAcc = await api('PATCH', `/api/accounts/${botAccountId}`, {
+      label: 'Savings Bot Renamed',
+      readMode: 'allowlist_only',
+      stepUp: { code: '654321' },
+    });
+    expect(patchBotAcc.status).toBe(200);
+    const patchAccountCall = bridge.calls.find(
+      (c) => c.method === 'PATCH' && c.url === `/owner/accounts/${botAccountId}`,
+    );
+    expect(patchAccountCall?.body).toEqual({
+      displayName: 'Savings Bot Renamed',
+      readMode: 'allowlist_only',
+      stepUp: { code: '654321' },
+    });
+    expect(patchAccountCall?.body).not.toHaveProperty('label');
 
     const linkStreamRes = await fetch(`${url}/api/accounts/${botAccountId}/link`, {
       method: 'POST',
@@ -505,18 +671,40 @@ describe('Control Center End-to-End Workflows', () => {
     });
     expect(goodGroup.json.token).toMatchObject({
       scopes: ['send:text', 'mandates:read'],
+      readAliasIds: null,
+    });
+    const tokenIssueCall = bridge.calls.find(
+      (c) => c.method === 'POST' && c.url === '/owner/tokens',
+    );
+    expect(tokenIssueCall?.body).toEqual({
+      name: 'billcutter-proactive',
+      accountIds: [botAccountId],
+      scopes: ['send:text', 'mandates:read'],
+      readAliasIds: null,
+      stepUp: { code: '654321' },
     });
 
-    // 5. Role-Aware Mandate Presets (Personal Negotiation Mandate)
+    // 5. Role-Aware Mandate Presets (Personal Negotiation & Bot Control Group)
     const presetsRes = await api('GET', '/api/mandates/presets');
     expect(presetsRes.status).toBe(200);
     const presetList = presetsRes.json.presets as { id: string }[];
     expect(presetList.map((p) => p.id)).toEqual(['bot-control-group', 'personal-negotiation']);
 
+    // Missing tokenIds rejected with ERR_VALIDATION
+    const missingTokenIdsReject = await api('POST', '/api/mandates', {
+      preset: 'personal-negotiation',
+      accountId: personalAccountId,
+      aliasIds: ['alias_isp_support'],
+      stepUp: { code: '654321' },
+    });
+    expect(missingTokenIdsReject.status).toBe(400);
+    expect(missingTokenIdsReject.json.code).toBe('ERR_VALIDATION');
+
     // Multi-alias rejected by default on personal-negotiation
     const multiAliasReject = await api('POST', '/api/mandates', {
       preset: 'personal-negotiation',
       accountId: personalAccountId,
+      tokenIds: ['tok_negotiator_1'],
       aliasIds: ['alias_isp_support', 'alias_second'],
       stepUp: { code: '654321' },
     });
@@ -526,18 +714,79 @@ describe('Control Center End-to-End Workflows', () => {
     const validPersonalMandate = await api('POST', '/api/mandates', {
       preset: 'personal-negotiation',
       accountId: personalAccountId,
+      tokenIds: ['tok_negotiator_1'],
       aliasIds: ['alias_isp_support'],
       ttlMinutes: 180,
       maxMessages: 25,
+      reason: 'Negotiate monthly ISP discount',
       stepUp: { code: '654321' },
     });
     expect(validPersonalMandate.status).toBe(201);
     expect(validPersonalMandate.json.preset).toBe('personal-negotiation');
     expect(String(validPersonalMandate.json.riskNotice)).toContain('Personal Account Risk Notice');
     expect(validPersonalMandate.json.mandate).toMatchObject({
-      maxMessages: 25,
+      tokenIds: ['tok_negotiator_1'],
+      actions: ['send:text', 'send:menu'],
+      budgetTotal: 25,
       approvalMode: 'required',
-      rateLimit: { maxMessages: 5, windowSeconds: 600 },
+      rateLimit: { count: 5, periodSeconds: 600 },
+    });
+
+    const mandateCalls = bridge.calls.filter(
+      (c) => c.method === 'POST' && c.url === '/owner/mandates',
+    );
+    expect(mandateCalls).toHaveLength(1);
+    const personalMandateBridgeBody = mandateCalls[0]?.body as Record<string, unknown>;
+    expect(Object.keys(personalMandateBridgeBody).sort()).toEqual([
+      'accountId',
+      'actions',
+      'aliasIds',
+      'allowMultiAliasPersonal',
+      'approvalMode',
+      'budgetTotal',
+      'expiresAt',
+      'rateLimit',
+      'stepUp',
+      'tokenIds',
+    ]);
+    expect(personalMandateBridgeBody).not.toHaveProperty('ttlMinutes');
+    expect(personalMandateBridgeBody).not.toHaveProperty('maxMessages');
+    expect(personalMandateBridgeBody).not.toHaveProperty('reason');
+    expect(personalMandateBridgeBody.rateLimit).toEqual({ count: 5, periodSeconds: 600 });
+
+    // Bot control group preset with legacy rateLimit shape normalized to { count, periodSeconds }
+    const validBotMandate = await api('POST', '/api/mandates', {
+      preset: 'bot-control-group',
+      accountId: botAccountId,
+      tokenIds: ['tok_proactive_1'],
+      aliasIds: ['alias_billcutter_group'],
+      budgetTotal: 60,
+      rateLimit: { maxMessages: 8, windowSeconds: 1800 },
+      stepUp: { code: '654321' },
+    });
+    expect(validBotMandate.status).toBe(201);
+    expect(validBotMandate.json.mandate).toMatchObject({
+      tokenIds: ['tok_proactive_1'],
+      actions: ['send:text'],
+      budgetTotal: 60,
+      approvalMode: 'auto',
+      rateLimit: { count: 8, periodSeconds: 1800 },
+    });
+
+    // Personal preset also accepts canonical { count, periodSeconds } rateLimit directly
+    const canonicalPersonalMandate = await api('POST', '/api/mandates', {
+      preset: 'personal-negotiation',
+      accountId: personalAccountId,
+      tokenIds: ['tok_negotiator_1'],
+      aliasIds: ['alias_isp_support'],
+      budgetTotal: 22,
+      rateLimit: { count: 4, periodSeconds: 600 },
+      stepUp: { code: '654321' },
+    });
+    expect(canonicalPersonalMandate.status).toBe(201);
+    expect(canonicalPersonalMandate.json.mandate).toMatchObject({
+      budgetTotal: 22,
+      rateLimit: { count: 4, periodSeconds: 600 },
     });
 
     // 6. Pending Approvals Inbox (Approve & Reject)
@@ -634,5 +883,77 @@ describe('Control Center End-to-End Workflows', () => {
     });
     expect(i7Fail.status).toBe(400);
     expect(i7Fail.json.code).toBe('ERR_INVARIANT_I7');
+  });
+
+  it('preserves explicit expiresAt verbatim for step-up opHash binding and rejects timestamps outside preset TTL window', () => {
+    const nowMs = Date.now();
+    // Valid personal-negotiation timestamp within [119, 241] minutes (including 60s grace window)
+    const exactExpiresAt = new Date(nowMs + 180 * 60_000 + 347).toISOString();
+    const parsedValid = CreateMandatePresetInputSchema.parse({
+      preset: 'personal-negotiation',
+      accountId: 'primary-personal',
+      tokenIds: ['tok_negotiator_1'],
+      aliasIds: ['alias_isp_support'],
+      expiresAt: exactExpiresAt,
+      stepUp: { challengeId: 'ch_1', code: '654321' },
+    });
+    const built = buildMandatePayloadFromPreset(parsedValid);
+    expect(built.bridgePayload.expiresAt).toBe(exactExpiresAt);
+
+    // Within 60s lower grace window (119.5 min for personal-negotiation minTtlMinutes=120)
+    const graceExpiresAt = new Date(nowMs + 119.5 * 60_000).toISOString();
+    const parsedGrace = CreateMandatePresetInputSchema.parse({
+      preset: 'personal-negotiation',
+      accountId: 'primary-personal',
+      tokenIds: ['tok_negotiator_1'],
+      aliasIds: ['alias_isp_support'],
+      expiresAt: graceExpiresAt,
+      stepUp: { challengeId: 'ch_2', code: '654321' },
+    });
+    expect(buildMandatePayloadFromPreset(parsedGrace).bridgePayload.expiresAt).toBe(graceExpiresAt);
+
+    // Too soon (below minTtlMinutes - 1 = 119 minutes)
+    const tooSoonExpiresAt = new Date(nowMs + 110 * 60_000).toISOString();
+    expect(() =>
+      buildMandatePayloadFromPreset(
+        CreateMandatePresetInputSchema.parse({
+          preset: 'personal-negotiation',
+          accountId: 'primary-personal',
+          tokenIds: ['tok_negotiator_1'],
+          aliasIds: ['alias_isp_support'],
+          expiresAt: tooSoonExpiresAt,
+          stepUp: { challengeId: 'ch_3', code: '654321' },
+        }),
+      ),
+    ).toThrow(/requires expiresAt within \[119, 241\] minutes/);
+
+    // Too far (above maxTtlMinutes + 1 = 241 minutes)
+    const tooFarExpiresAt = new Date(nowMs + 250 * 60_000).toISOString();
+    expect(() =>
+      buildMandatePayloadFromPreset(
+        CreateMandatePresetInputSchema.parse({
+          preset: 'personal-negotiation',
+          accountId: 'primary-personal',
+          tokenIds: ['tok_negotiator_1'],
+          aliasIds: ['alias_isp_support'],
+          expiresAt: tooFarExpiresAt,
+          stepUp: { challengeId: 'ch_4', code: '654321' },
+        }),
+      ),
+    ).toThrow(/requires expiresAt within \[119, 241\] minutes/);
+
+    // Unparseable timestamp
+    expect(() =>
+      buildMandatePayloadFromPreset(
+        CreateMandatePresetInputSchema.parse({
+          preset: 'personal-negotiation',
+          accountId: 'primary-personal',
+          tokenIds: ['tok_negotiator_1'],
+          aliasIds: ['alias_isp_support'],
+          expiresAt: 'not-an-iso-timestamp',
+          stepUp: { challengeId: 'ch_5', code: '654321' },
+        }),
+      ),
+    ).toThrow(/Invalid expiresAt timestamp/);
   });
 });
