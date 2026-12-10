@@ -56,6 +56,9 @@ jobs:
       - name: Zero-PII hygiene check
         run: npm run check:pii
 
+      - name: Validate OpenSpec specifications (strict)
+        run: npx --yes @fission-ai/openspec@1.14.3 validate --all --strict
+
       - name: Build workspaces
         run: npm run build
 

@@ -1,6 +1,9 @@
 {
   "files": [],
   "references": [
-    { "path": "./packages/sdk" }
+    { "path": "./packages/sdk" },
+    { "path": "./packages/mcp-sync" },
+    { "path": "./packages/create-wa-agent" },
+    { "path": "./apps/control-center" }
   ]
 }

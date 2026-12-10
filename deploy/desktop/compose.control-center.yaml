@@ -1,0 +1,56 @@
+# Hardened Desktop Docker Compose overlay for @whatsapp-agents/control-center.
+#
+# Usage (alongside wa-mcp-gateway V1.2 running its opt-in Owner HTTP Bridge on 127.0.0.1:8790):
+#
+#   Option A — Local Node.js (simplest on macOS/Windows/Linux):
+#     npm run build
+#     CONTROL_CENTER_HOST=127.0.0.1 CONTROL_CENTER_PORT=8795 \
+#       OWNER_BRIDGE_URL=http://127.0.0.1:8790 \
+#       npm run control-center:start
+#
+#   Option B — Containerized Compose overlay (Linux host-network loopback or shared compose network):
+#     docker compose -f deploy/desktop/compose.control-center.yaml up -d
+#
+# Security guarantees:
+# - Control Center refuses non-loopback bind hosts (`CONTROL_CENTER_HOST` MUST be 127.0.0.1, localhost, or ::1).
+# - Published port is strictly pinned to `127.0.0.1:8795:8795` (never exposed to LAN / 0.0.0.0).
+# - Runs read-only root filesystem, non-root UID/GID 10001, dropped Linux capabilities, no-new-privileges.
+# - Bridge `obs_*` session secrets live strictly in server process memory (no secret volume mounted).
+
+services:
+  control-center:
+    image: node:24-alpine
+    container_name: wa-control-center
+    working_dir: /app
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    network_mode: host
+    environment:
+      NODE_ENV: production
+      CONTROL_CENTER_HOST: "127.0.0.1"
+      CONTROL_CENTER_PORT: "8795"
+      OWNER_BRIDGE_URL: "${OWNER_BRIDGE_URL:-http://127.0.0.1:8790}"
+      CONTROL_CENTER_DOMAIN_MCPS: "${CONTROL_CENTER_DOMAIN_MCPS:-[]}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    volumes:
+      - ../../:/app:ro
+    command: ["node", "/app/apps/control-center/dist/cli.js"]
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8795/api/session').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
