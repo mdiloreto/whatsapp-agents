@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
   AgentSdkError,
+  assertLoopbackBindHost,
   createAgentLogger,
   createAgentRuntime,
   createAgentScheduler,
@@ -986,6 +987,15 @@ describe('packages/sdk — V1.1/V1.2 capability gate, GatewayMcpClient & hardene
       });
       expect(runtime.isReady()).toBe(false);
       expect(runtime.mcpServer?.server.listening).toBe(false);
+    });
+
+    it('rejects 0.0.0.0 bind by default and allows it only with explicit allowContainerBind opt-in', () => {
+      expect(() => assertLoopbackBindHost('0.0.0.0')).toThrow(AgentSdkError);
+      expect(assertLoopbackBindHost('0.0.0.0', { allowContainerBind: true })).toBe('0.0.0.0');
+      expect(assertLoopbackBindHost('::', { allowContainerBind: true })).toBe('::');
+      expect(() => assertLoopbackBindHost('192.168.1.50', { allowContainerBind: true })).toThrow(
+        AgentSdkError,
+      );
     });
   });
 });

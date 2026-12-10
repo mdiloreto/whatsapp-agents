@@ -32,18 +32,26 @@ const BEARER_HEADER_REGEX = /^Bearer\s+(\S+)$/i;
 
 /**
  * Enforces loopback-only binding for the hardened Domain MCP server (I1/I4).
- * Rejects non-loopback bind hosts (e.g. `0.0.0.0`, `::`, LAN IPs, hostnames) with `ERR_INVALID_URL`.
+ * Rejects non-loopback bind hosts (e.g. `0.0.0.0`, `::`, LAN IPs, hostnames) with `ERR_INVALID_URL`
+ * unless `allowContainerBind` is explicitly enabled for Docker bridge containers whose published
+ * host port is pinned to `127.0.0.1` and protected by strict Host/Origin allowlists.
  */
-export function assertLoopbackBindHost(host: string): string {
+export function assertLoopbackBindHost(
+  host: string,
+  options?: { readonly allowContainerBind?: boolean },
+): string {
   const normalized = host.trim();
-  if (normalized !== '127.0.0.1' && normalized !== '::1') {
-    throw new AgentSdkError(
-      'ERR_INVALID_URL',
-      `Domain MCP server must bind exclusively to loopback ('127.0.0.1' or '::1'); got '${host}'`,
-      { details: { listenHost: host } },
-    );
+  if (normalized === '127.0.0.1' || normalized === '::1') {
+    return normalized;
   }
-  return normalized;
+  if (options?.allowContainerBind === true && (normalized === '0.0.0.0' || normalized === '::')) {
+    return normalized;
+  }
+  throw new AgentSdkError(
+    'ERR_INVALID_URL',
+    `Domain MCP server must bind exclusively to loopback ('127.0.0.1' or '::1'); got '${host}'`,
+    { details: { listenHost: host } },
+  );
 }
 
 export function buildDefaultAllowedHosts(
@@ -404,6 +412,7 @@ export interface DomainMcpServerOptions {
   readonly version?: string;
   readonly listenHost?: string;
   readonly listenPort: number;
+  readonly allowContainerBind?: boolean;
   readonly mcpPath?: string;
   readonly allowedHosts?: readonly string[];
   readonly extraAllowedHosts?: readonly string[];
@@ -528,8 +537,12 @@ export function createDomainMcpServer(options: DomainMcpServerOptions): DomainMc
   }
 
   const version = options.version ?? '0.1.0';
-  // Enforce loopback-only binding fail-closed at startup.
-  const listenHost = assertLoopbackBindHost(options.listenHost ?? DEFAULT_DOMAIN_MCP_HOST);
+  // Enforce loopback-only binding fail-closed at startup (opt-in container bridge bind via option or env).
+  const allowContainerBind =
+    options.allowContainerBind ?? process.env.WA_SDK_ALLOW_CONTAINER_BIND === 'true';
+  const listenHost = assertLoopbackBindHost(options.listenHost ?? DEFAULT_DOMAIN_MCP_HOST, {
+    allowContainerBind,
+  });
   const listenPort = options.listenPort;
   const mcpPath = options.mcpPath ?? DEFAULT_DOMAIN_MCP_PATH;
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_DOMAIN_MCP_MAX_BODY_BYTES;
