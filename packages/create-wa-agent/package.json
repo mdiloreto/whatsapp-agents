@@ -1,0 +1,38 @@
+{
+  "name": "create-wa-agent",
+  "version": "0.1.0",
+  "description": "Scaffold a clean, zero-PII TypeScript WhatsApp domain agent wired to @whatsapp-agents/sdk",
+  "private": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/whatsapp-agents/whatsapp-agents.git",
+    "directory": "packages/create-wa-agent"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "create-wa-agent": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "!dist/*.tsbuildinfo"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "test": "vitest run"
+  }
+}
