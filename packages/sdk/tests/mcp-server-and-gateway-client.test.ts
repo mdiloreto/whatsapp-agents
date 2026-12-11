@@ -89,7 +89,19 @@ interface FakeGatewayServer {
   stop(): Promise<void>;
 }
 
-async function startFakeGatewayMcpServer(expectedToken: string): Promise<FakeGatewayServer> {
+const gatewayAlias = {
+  id: 'alias-alerts-group',
+  accountId: 'acct-bot',
+  alias: 'alerts_group',
+  type: 'group',
+  displayName: 'Savings Alerts',
+  allowlisted: true,
+};
+
+async function startFakeGatewayMcpServer(
+  expectedToken: string,
+  inventory: { aliases?: Record<string, unknown>; mandates?: Record<string, unknown> } = {},
+): Promise<FakeGatewayServer> {
   const state: {
     responseMode: 'json' | 'sse';
     capabilities: string[];
@@ -157,18 +169,9 @@ async function startFakeGatewayMcpServer(expectedToken: string): Promise<FakeGat
           structuredContent: structured,
         };
       } else if (toolName === 'wa_aliases_list') {
-        const structured = {
+        const structured = inventory.aliases ?? {
           accountId: 'acct-bot',
-          aliases: [
-            {
-              id: 'alias-alerts-group',
-              accountId: 'acct-bot',
-              alias: 'alerts_group',
-              type: 'group',
-              displayName: 'Savings Alerts',
-              allowlisted: true,
-            },
-          ],
+          aliases: [gatewayAlias],
         };
         rpcResult = {
           content: [{ type: 'text', text: JSON.stringify(structured) }],
@@ -272,7 +275,7 @@ async function startFakeGatewayMcpServer(expectedToken: string): Promise<FakeGat
           structuredContent: structured,
         };
       } else if (toolName === 'wa_mandates_list') {
-        const structured = {
+        const structured = inventory.mandates ?? {
           accountId: 'acct-bot',
           mandates: [],
         };
@@ -407,7 +410,7 @@ describe('packages/sdk — V1.1/V1.2 capability gate, GatewayMcpClient & hardene
       expect(accounts.readAliasIds).toEqual(['alias-alerts-group']);
 
       const aliases = await client.listAliases('acct-bot');
-      expect(aliases.aliases[0]?.alias).toBe('alerts_group');
+      expect(aliases).toEqual({ accountId: 'acct-bot', aliases: [gatewayAlias] });
 
       const listRes = await client.listMessages({ accountId: 'acct-bot' });
       expect(listRes.nextCursor).toBe('cur-1');
@@ -463,7 +466,7 @@ describe('packages/sdk — V1.1/V1.2 capability gate, GatewayMcpClient & hardene
       expect(mediaRes.mimeType).toBe('image/jpeg');
 
       const mandatesRes = await client.listMandates('acct-bot');
-      expect(mandatesRes.mandates).toEqual([]);
+      expect(mandatesRes).toEqual({ accountId: 'acct-bot', mandates: [] });
 
       const outboxStatus = await client.getOutboxStatus({
         accountId: 'acct-bot',
@@ -504,6 +507,96 @@ describe('packages/sdk — V1.1/V1.2 capability gate, GatewayMcpClient & hardene
       await expect(badClient.listAccounts()).rejects.toMatchObject({
         code: 'ERR_UNAUTHORIZED',
         httpStatus: 401,
+      });
+    });
+
+    const elevation = {
+      id: 'elevation-1',
+      accountId: 'acct-bot',
+      actions: ['send:text', 'send:menu', 'send:media'],
+      targetMode: 'all_except_blacklist',
+      aliasIds: [],
+      budgetTotal: 100,
+      budgetRemaining: 0,
+      rateLimit: { count: 1000, periodSeconds: 3600 },
+      rateUsedInWindow: 7,
+      approvalMode: 'required',
+      expiresAt: '2026-12-04T16:00:00.000Z',
+      createdAt: '2026-12-04T15:00:00.000Z',
+    };
+
+    it.each(['inventory-cursor', null])('preserves extended inventory with cursor %s and checks only scoped read aliases', async (nextCursor) => {
+      const aliases = {
+        accountId: 'acct-bot',
+        aliases: [
+          { ...gatewayAlias, source: 'owner' },
+          { ...gatewayAlias, id: 'alias-other-group', alias: 'other_group', source: 'auto' },
+        ],
+        nextCursor,
+      };
+      const mandates = {
+        accountId: 'acct-bot',
+        mandates: [],
+        elevations: [
+          elevation,
+          { ...elevation, id: 'elevation-2', rateLimit: null, rateUsedInWindow: null },
+        ],
+      };
+      const gwToken = 'gw-inventory-token';
+      const fakeGw = await startFakeGatewayMcpServer(gwToken, { aliases, mandates });
+      serversToStop.push(fakeGw);
+      const client = createGatewayMcpClient({ endpointUrl: fakeGw.url, bearerToken: gwToken });
+      const capabilityGate = { mode: 'strict', expectedReadAliasIds: ['alias-alerts-group'] } as const;
+
+      await expect(client.listAliases('acct-bot')).resolves.toEqual(aliases);
+      await expect(client.listMandates('acct-bot')).resolves.toEqual(mandates);
+      await expect(verifyGatewayCapabilities(client, capabilityGate)).resolves.toMatchObject({
+        readAliasIds: ['alias-alerts-group'],
+      });
+
+      fakeGw.readAliasIds = ['alias-alerts-group', 'alias-other-group'];
+      await expect(verifyGatewayCapabilities(client, capabilityGate)).rejects.toMatchObject({
+        code: 'ERR_CAPABILITY_GATE_FAILED',
+      });
+    });
+
+    it.each([
+      ['unsupported source', { aliases: [{ ...gatewayAlias, source: 'manual' }] }],
+      ['non-string cursor', { nextCursor: 12 }],
+      ['unknown alias field', { aliases: [{ ...gatewayAlias, privateField: true }] }],
+    ])('rejects alias inventory with %s', async (_description, invalidFields) => {
+      const gwToken = 'gw-inventory-token';
+      const fakeGw = await startFakeGatewayMcpServer(gwToken, {
+        aliases: { accountId: 'acct-bot', aliases: [gatewayAlias], ...invalidFields },
+      });
+      serversToStop.push(fakeGw);
+      const client = createGatewayMcpClient({ endpointUrl: fakeGw.url, bearerToken: gwToken });
+
+      await expect(client.listAliases('acct-bot')).rejects.toMatchObject({
+        code: 'ERR_GATEWAY_PROTOCOL',
+        details: { tool: 'wa_aliases_list' },
+      });
+    });
+
+    it.each([
+      ['a non-array elevation field', {}],
+      ['a missing elevation id', [{ ...elevation, id: undefined }]],
+      ['an unsupported elevation action', [{ ...elevation, actions: ['media:download'] }]],
+      ['an unsupported elevation target mode', [{ ...elevation, targetMode: 'all' }]],
+      ['an out-of-range elevation budget', [{ ...elevation, budgetTotal: 101 }]],
+      ['an out-of-range elevation rate', [{ ...elevation, rateLimit: { count: 1001, periodSeconds: 3600 } }]],
+      ['an unknown elevation field', [{ ...elevation, privateField: true }]],
+    ])('rejects mandate inventory with %s', async (_description, elevations) => {
+      const gwToken = 'gw-inventory-token';
+      const fakeGw = await startFakeGatewayMcpServer(gwToken, {
+        mandates: { accountId: 'acct-bot', mandates: [], elevations },
+      });
+      serversToStop.push(fakeGw);
+      const client = createGatewayMcpClient({ endpointUrl: fakeGw.url, bearerToken: gwToken });
+
+      await expect(client.listMandates('acct-bot')).rejects.toMatchObject({
+        code: 'ERR_GATEWAY_PROTOCOL',
+        details: { tool: 'wa_mandates_list' },
       });
     });
 
