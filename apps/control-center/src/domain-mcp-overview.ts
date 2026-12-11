@@ -283,7 +283,8 @@ export async function queryDomainMcpOverview(
           continue;
         }
 
-        if (rawTool.name === 'schedule_status' || SAFE_SUMMARY_TOOL_PATTERN.test(rawTool.name)) {
+        const isBillcutterReport = rawTool.name === 'billcutter_savings_report' && rawTool.annotations?.readOnlyHint === true;
+        if (rawTool.name === 'schedule_status' || SAFE_SUMMARY_TOOL_PATTERN.test(rawTool.name) || isBillcutterReport) {
           try {
             const callRes = await callDomainMcpRpc(
               validatedUrl.toString(),

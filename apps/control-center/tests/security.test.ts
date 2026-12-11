@@ -27,7 +27,9 @@ function rawHttpRequest(options: {
         port: options.port,
         method: options.method,
         path: options.path,
-        headers: options.headers,
+        headers: options.body === undefined
+          ? options.headers
+          : { ...options.headers, 'content-length': Buffer.byteLength(options.body) },
       },
       (res) => {
         const chunks: Buffer[] = [];
