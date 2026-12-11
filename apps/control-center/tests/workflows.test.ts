@@ -407,10 +407,12 @@ describe('Control Center End-to-End Workflows', () => {
     readonly readToken: string;
     readonly invokedTools: string[];
     readonly sawOriginHeader: () => boolean;
+    readonly setReportAnnotations: (annotations: { readOnlyHint?: boolean; destructiveHint?: boolean }) => void;
   }> {
     const readToken = 'dom_read_only_token_123';
     const invokedTools: string[] = [];
     let originSeen = false;
+    let reportAnnotations: { readOnlyHint?: boolean; destructiveHint?: boolean } = { readOnlyHint: true };
 
     const server = http.createServer((req, res) => {
       if (req.headers.origin !== undefined) {
@@ -467,6 +469,7 @@ describe('Control Center End-to-End Workflows', () => {
                     description: 'Read-only accumulated savings summary',
                     annotations: { readOnlyHint: true },
                   },
+                  { name: 'billcutter_savings_report', annotations: reportAnnotations },
                   {
                     name: 'billcutter_propose_negotiation',
                     description: 'Write-adjacent proposal tool (must never be called by overview)',
@@ -484,7 +487,9 @@ describe('Control Center End-to-End Workflows', () => {
           const payload =
             rpc.params.name === 'schedule_status'
               ? { jobs: [{ id: 'weekly-audit', nextRunAt: '2026-12-14T12:00:00Z' }] }
-              : { estimatedMonthlySavingsUsd: 42.5, openNegotiations: 1 };
+              : rpc.params.name === 'billcutter_savings_report'
+                ? { version: 2, byCurrency: [{ currency: 'ARS', realizedSavingsMinor: 200 }] }
+                : { estimatedMonthlySavingsUsd: 42.5, openNegotiations: 1 };
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(
             JSON.stringify({
@@ -511,6 +516,7 @@ describe('Control Center End-to-End Workflows', () => {
       readToken,
       invokedTools,
       sawOriginHeader: () => originSeen,
+      setReportAnnotations(annotations) { reportAnnotations = annotations; },
     };
   }
 
@@ -809,7 +815,7 @@ describe('Control Center End-to-End Workflows', () => {
     expect(overviewRes.status).toBe(200);
     expect(overviewRes.json.readOnlyEnforced).toBe(true);
     expect(domainMcp.sawOriginHeader()).toBe(false);
-    expect(domainMcp.invokedTools).toEqual(['schedule_status', 'billcutter_savings_summary']);
+    expect(domainMcp.invokedTools).toEqual(['schedule_status', 'billcutter_savings_summary', 'billcutter_savings_report']);
     expect(domainMcp.invokedTools).not.toContain('billcutter_propose_negotiation');
     const overviewAgents = overviewRes.json.agents as {
       id: string;
@@ -821,6 +827,16 @@ describe('Control Center End-to-End Workflows', () => {
       estimatedMonthlySavingsUsd: 42.5,
       openNegotiations: 1,
     });
+    expect(overviewAgents[0]?.summaries.billcutter_savings_report).toEqual({
+      version: 2,
+      byCurrency: [{ currency: 'ARS', realizedSavingsMinor: 200 }],
+    });
+    for (const annotations of [{}, { readOnlyHint: true, destructiveHint: true }]) {
+      domainMcp.setReportAnnotations(annotations);
+      domainMcp.invokedTools.length = 0;
+      expect((await api('GET', '/api/agents/overview')).status).toBe(200);
+      expect(domainMcp.invokedTools).toEqual(['schedule_status', 'billcutter_savings_summary']);
+    }
 
     // 8. 1-Click AI Client Sync: Dry-Run Preview, Atomic Backup Apply, and Invariant I7 check
     const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-sync-test-'));
