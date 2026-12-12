@@ -103,6 +103,7 @@ export const AgentAliasSchema = z.strictObject({
   type: AliasTypeSchema,
   displayName: z.string().min(1).max(128),
   allowlisted: z.boolean(),
+  source: z.enum(['owner', 'auto']).optional(),
 });
 export type AgentAlias = z.infer<typeof AgentAliasSchema>;
 
@@ -263,6 +264,25 @@ export const MandateSchema = z.strictObject({
 });
 export type Mandate = z.infer<typeof MandateSchema>;
 
+export const AgentElevationSummarySchema = z.strictObject({
+  id: z.string().min(1),
+  accountId: z.string().min(1),
+  actions: z.array(OutboxActionSchema).min(1),
+  targetMode: z.enum(['whitelist', 'all_except_blacklist']),
+  aliasIds: z.array(z.string().min(1)),
+  budgetTotal: z.number().int().min(1).max(100),
+  budgetRemaining: z.number().int().min(0).max(100),
+  rateLimit: z.strictObject({
+    count: z.number().int().min(1).max(1000),
+    periodSeconds: z.number().int().min(60).max(3600),
+  }).nullable().optional(),
+  rateUsedInWindow: z.number().int().min(0).nullable().optional(),
+  approvalMode: MandateApprovalModeSchema,
+  expiresAt: z.string().min(1),
+  createdAt: z.string().min(1),
+});
+export type AgentElevationSummary = z.infer<typeof AgentElevationSummarySchema>;
+
 export const GATEWAY_ERROR_CODES = [
   'ERR_VALIDATION',
   'ERR_MEDIA_INVALID',
@@ -347,6 +367,7 @@ export type WaAccountsListOutput = z.infer<typeof WaAccountsListOutputSchema>;
 export const WaAliasesListOutputSchema = z.strictObject({
   accountId: z.string().min(1),
   aliases: z.array(AgentAliasSchema),
+  nextCursor: z.string().nullable().optional(),
 });
 export type WaAliasesListOutput = z.infer<typeof WaAliasesListOutputSchema>;
 
@@ -444,6 +465,7 @@ export type WaMediaDownloadOutput = z.infer<typeof WaMediaDownloadOutputSchema>;
 export const WaMandatesListOutputSchema = z.strictObject({
   accountId: z.string().min(1),
   mandates: z.array(MandateSchema),
+  elevations: z.array(AgentElevationSummarySchema).optional(),
 });
 export type WaMandatesListOutput = z.infer<typeof WaMandatesListOutputSchema>;
 
