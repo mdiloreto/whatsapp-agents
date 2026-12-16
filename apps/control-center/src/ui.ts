@@ -840,8 +840,16 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
         el('outbox-error').textContent = res.ok ? '' : String(res.data.message || res.data.error || ('Request failed (HTTP ' + res.status + ')'));
       }
 
+      async function outboxApi(method, path, body) {
+        try {
+          return await api(method, '/api/outbox/' + path, body);
+        } catch {
+          return { ok: false, status: 0, data: { message: 'No answer from the Control Center. An action in progress may still have gone through; refresh the queue to check.' } };
+        }
+      }
+
       async function refreshOutbox() {
-        const res = await api('GET', '/api/outbox/pending');
+        const res = await outboxApi('GET', 'pending');
         showOutboxError(res);
         const box = el('outbox-list');
         box.textContent = '';
@@ -889,10 +897,9 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
             approveBtn.disabled = true;
             rejectBtn.disabled = true;
             const stepUpInput = el('outbox-stepup');
-            const res = await api('POST', '/api/outbox/' + encodeURIComponent(msg.id) + '/approve', {
-              stepUp: { code: stepUpInput.value },
-            });
+            const code = stepUpInput.value;
             stepUpInput.value = '';
+            const res = await outboxApi('POST', encodeURIComponent(msg.id) + '/approve', { stepUp: { code } });
             await refreshOutbox();
             if (!res.ok) showOutboxError(res);
             else if (res.data.item && res.data.item.status === 'cancelled') {
@@ -907,7 +914,7 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
           rejectBtn.addEventListener('click', async () => {
             approveBtn.disabled = true;
             rejectBtn.disabled = true;
-            const res = await api('POST', '/api/outbox/' + encodeURIComponent(msg.id) + '/reject', {});
+            const res = await outboxApi('POST', encodeURIComponent(msg.id) + '/reject', {});
             await refreshOutbox();
             if (!res.ok) showOutboxError(res);
           });
