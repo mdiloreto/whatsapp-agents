@@ -867,6 +867,11 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
           heading.textContent = 'Target Alias: ' + String(msg.aliasId || 'unknown');
           item.appendChild(heading);
 
+          const action = document.createElement('div');
+          action.className = 'muted';
+          action.textContent = 'Action: ' + String(msg.action || 'unknown');
+          item.appendChild(action);
+
           const reason = document.createElement('div');
           reason.className = 'muted';
           reason.textContent = 'Reason: ' + String(msg.approvalReason || 'owner_approval_required');
@@ -881,6 +886,8 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
           approveBtn.className = 'btn primary';
           approveBtn.textContent = 'Approve (Step-Up)';
           approveBtn.addEventListener('click', async () => {
+            approveBtn.disabled = true;
+            rejectBtn.disabled = true;
             const stepUpInput = el('outbox-stepup');
             const res = await api('POST', '/api/outbox/' + encodeURIComponent(msg.id) + '/approve', {
               stepUp: { code: stepUpInput.value },
@@ -888,6 +895,9 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
             stepUpInput.value = '';
             await refreshOutbox();
             if (!res.ok) showOutboxError(res);
+            else if (res.data.item && res.data.item.status === 'cancelled') {
+              el('outbox-error').textContent = 'The gateway cancelled this message instead of sending it' + (res.data.item.cancelReason ? ': ' + String(res.data.item.cancelReason) : '.');
+            }
           });
 
           const rejectBtn = document.createElement('button');
@@ -895,6 +905,8 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
           rejectBtn.className = 'btn danger';
           rejectBtn.textContent = 'Reject & Refund Budget';
           rejectBtn.addEventListener('click', async () => {
+            approveBtn.disabled = true;
+            rejectBtn.disabled = true;
             const res = await api('POST', '/api/outbox/' + encodeURIComponent(msg.id) + '/reject', {});
             await refreshOutbox();
             if (!res.ok) showOutboxError(res);

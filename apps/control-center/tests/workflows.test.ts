@@ -420,6 +420,7 @@ describe('Control Center End-to-End Workflows', () => {
                   selectedText: 'Yes, proceed',
                 }),
                 mockOutboxItem('out_45', 'send:text', {}),
+                mockOutboxItem('out_46', 'send:text', { text: `${'x'.repeat(253)}...` }),
               ],
             }),
           );
@@ -1069,30 +1070,32 @@ describe('Control Center End-to-End Workflows', () => {
       const res = await api('GET', '/api/outbox/pending');
       expect(res.status).toBe(200);
       const reason = 'personal_negotiation_mandate_requires_approval';
+      const base = { aliasId: 'alias_isp_support', approvalReason: reason };
       expect(res.json.items).toEqual([
         {
+          ...base,
           id: 'out_42',
-          aliasId: 'alias_isp_support',
-          approvalReason: reason,
+          action: 'send:text',
           text: 'Hello, can we review my promotional discount? <script>bad</script>',
         },
         {
+          ...base,
           id: 'out_43',
-          aliasId: 'alias_isp_support',
-          approvalReason: reason,
-          text: 'invoice-demo.pdf\nMarch invoice',
+          action: 'send:media',
+          text: 'File: invoice-demo.pdf\nCaption: March invoice',
         },
         {
+          ...base,
           id: 'out_44',
-          aliasId: 'alias_isp_support',
-          approvalReason: reason,
-          text: 'opt_yes\nYes, proceed',
+          action: 'send:menu',
+          text: 'Option: opt_yes\nLabel: Yes, proceed',
         },
+        { ...base, id: 'out_45', action: 'send:text', text: '[no preview available]' },
         {
-          id: 'out_45',
-          aliasId: 'alias_isp_support',
-          approvalReason: reason,
-          text: '[no preview available]',
+          ...base,
+          id: 'out_46',
+          action: 'send:text',
+          text: `${'x'.repeat(253)}...\n[this preview may be cut; the full content is what gets approved]`,
         },
       ]);
     });
@@ -1133,7 +1136,7 @@ describe('Control Center End-to-End Workflows', () => {
       expect(res.status).toBe(403);
       expect(res.json.code).toBe('ERR_POLICY_DENIED');
       expect(String(res.json.error)).toContain('passkey');
-      expect(String(res.json.error)).toContain('wa-owner outbox approve');
+      expect(String(res.json.error)).toContain('wa-owner outbox approve out_42 --wait-passkey');
       expect(callsTo(bridge, /\/approve$/)).toHaveLength(0);
     });
 
@@ -1163,6 +1166,14 @@ describe('Control Center End-to-End Workflows', () => {
     it('still requires a non-empty step-up credential before contacting the gateway', async () => {
       const { bridge, api } = await startPairedApp();
       const res = await api('POST', '/api/outbox/out_42/approve', { stepUp: { code: '  ' } });
+      expect(res.status).toBe(400);
+      expect(callsTo(bridge, /^\/owner\/stepup\/challenge$/)).toHaveLength(0);
+      expect(callsTo(bridge, /\/approve$/)).toHaveLength(0);
+    });
+
+    it('refuses a step-up object without a usable credential before creating a challenge', async () => {
+      const { bridge, api } = await startPairedApp();
+      const res = await api('POST', '/api/outbox/out_42/approve', { stepUp: { unknownKey: 'abc' } });
       expect(res.status).toBe(400);
       expect(callsTo(bridge, /^\/owner\/stepup\/challenge$/)).toHaveLength(0);
       expect(callsTo(bridge, /\/approve$/)).toHaveLength(0);

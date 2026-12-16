@@ -185,6 +185,14 @@ function normalizeKnownChats(body: unknown): unknown {
   return { chats };
 }
 
+const PREVIEW_FIELDS = [
+  ['text', ''],
+  ['fileName', 'File: '],
+  ['caption', 'Caption: '],
+  ['selectedOptionId', 'Option: '],
+  ['selectedText', 'Label: '],
+] as const;
+
 // The gateway nests the readable content of an outbox item under an action-specific payloadPreview.
 function normalizePendingOutbox(body: unknown): unknown {
   const rawItems =
@@ -195,18 +203,24 @@ function normalizePendingOutbox(body: unknown): unknown {
   const items = rawItems
     .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
     .map((item) => {
-      const preview = item.payloadPreview;
-      const text =
-        typeof preview === 'object' && preview !== null
-          ? Object.values(preview)
-              .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
-              .join('\n')
-          : '';
+      const preview = (
+        typeof item.payloadPreview === 'object' && item.payloadPreview !== null ? item.payloadPreview : {}
+      ) as Record<string, unknown>;
+      const parts = PREVIEW_FIELDS.flatMap(([field, label]) => {
+        const value = preview[field];
+        return typeof value === 'string' && value.trim().length > 0 ? [{ line: label + value, value }] : [];
+      });
+      const lines = parts.map((part) => part.line);
+      // The gateway truncates each preview field with a trailing "..."; the owner approves the full content.
+      if (parts.some((part) => part.value.endsWith('...'))) {
+        lines.push('[this preview may be cut; the full content is what gets approved]');
+      }
       return {
         id: item.outboxId,
+        action: item.action,
         aliasId: item.aliasId,
         approvalReason: item.approvalReason,
-        text: text.length > 0 ? text : '[no preview available]',
+        text: lines.length > 0 ? lines.join('\n') : '[no preview available]',
       };
     });
 
@@ -245,12 +259,16 @@ export function createControlCenterServer(
     if (typeof supplied?.challengeId === 'string' && supplied.challengeId.length > 0) {
       return { ok: true, stepUp };
     }
-    const credential =
-      typeof stepUp === 'string'
-        ? stepUp
-        : Object.values(supplied ?? {}).find(
-            (v): v is string => typeof v === 'string' && v.trim().length > 0,
-          );
+    const credential = [stepUp, supplied?.code, supplied?.passphrase].find(
+      (v): v is string => typeof v === 'string' && v.trim().length > 0,
+    );
+    if (credential === undefined) {
+      throw new ControlCenterError(
+        'ERR_VALIDATION',
+        'Fresh step-up confirmation is required for every outbox approval (never cached)',
+        { statusCode: 400 },
+      );
+    }
 
     const challenge = await bridgeClient.createStepUpChallenge({
       operation: 'outbox:approve',
@@ -273,7 +291,7 @@ export function createControlCenterServer(
     if (factorType !== 'totp' && factorType !== 'passphrase') {
       throw new ControlCenterError(
         'ERR_POLICY_DENIED',
-        'This page cannot confirm with a passkey. Approve this item with `wa-owner outbox approve` instead.',
+        `This page cannot confirm with a passkey. Approve this item with \`wa-owner outbox approve ${outboxId} --wait-passkey\` instead.`,
         { statusCode: 403 },
       );
     }
