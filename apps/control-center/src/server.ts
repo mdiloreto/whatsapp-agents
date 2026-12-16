@@ -185,6 +185,34 @@ function normalizeKnownChats(body: unknown): unknown {
   return { chats };
 }
 
+// The gateway nests the readable content of an outbox item under an action-specific payloadPreview.
+function normalizePendingOutbox(body: unknown): unknown {
+  const rawItems =
+    typeof body === 'object' && body !== null && Array.isArray((body as { items?: unknown }).items)
+      ? (body as { items: unknown[] }).items
+      : [];
+
+  const items = rawItems
+    .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+    .map((item) => {
+      const preview = item.payloadPreview;
+      const text =
+        typeof preview === 'object' && preview !== null
+          ? Object.values(preview)
+              .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+              .join('\n')
+          : '';
+      return {
+        id: item.outboxId,
+        aliasId: item.aliasId,
+        approvalReason: item.approvalReason,
+        text: text.length > 0 ? text : '[no preview available]',
+      };
+    });
+
+  return { items };
+}
+
 export function createControlCenterServer(
   options: ControlCenterServerOptions = {},
 ): ControlCenterServerHandle {
@@ -202,6 +230,58 @@ export function createControlCenterServer(
     bridgeUrl: options.bridgeUrl ?? DEFAULT_OWNER_BRIDGE_URL,
     ...(options.bridgeTimeoutMs !== undefined ? { requestTimeoutMs: options.bridgeTimeoutMs } : {}),
   });
+
+  // The gateway only accepts an approval proven with a challenge bound to that exact item, and it
+  // picks the factor, so the single credential the browser sends is routed by the challenge's factorType.
+  async function bindOutboxStepUp(
+    outboxId: string,
+    stepUp: unknown,
+  ): Promise<
+    | { readonly ok: true; readonly stepUp: unknown }
+    | { readonly ok: false; readonly status: number; readonly body: unknown }
+  > {
+    const supplied =
+      typeof stepUp === 'object' && stepUp !== null ? (stepUp as Record<string, unknown>) : undefined;
+    if (typeof supplied?.challengeId === 'string' && supplied.challengeId.length > 0) {
+      return { ok: true, stepUp };
+    }
+    const credential =
+      typeof stepUp === 'string'
+        ? stepUp
+        : Object.values(supplied ?? {}).find(
+            (v): v is string => typeof v === 'string' && v.trim().length > 0,
+          );
+
+    const challenge = await bridgeClient.createStepUpChallenge({
+      operation: 'outbox:approve',
+      params: { outboxId },
+      mode: 'factor',
+    });
+    if (challenge.status < 200 || challenge.status >= 300) {
+      return { ok: false, status: challenge.status, body: challenge.body };
+    }
+    const { challengeId, factorType } = (
+      typeof challenge.body === 'object' && challenge.body !== null ? challenge.body : {}
+    ) as { challengeId?: unknown; factorType?: unknown };
+    if (typeof challengeId !== 'string' || challengeId.length === 0) {
+      throw new ControlCenterError(
+        'ERR_BRIDGE_REQUEST',
+        'Owner Bridge returned a step-up challenge without a challengeId',
+        { statusCode: 502 },
+      );
+    }
+    if (factorType !== 'totp' && factorType !== 'passphrase') {
+      throw new ControlCenterError(
+        'ERR_POLICY_DENIED',
+        'This page cannot confirm with a passkey. Approve this item with `wa-owner outbox approve` instead.',
+        { statusCode: 403 },
+      );
+    }
+    return {
+      ok: true,
+      stepUp: { challengeId, [factorType === 'totp' ? 'code' : 'passphrase']: credential },
+    };
+  }
 
   const domainMcpTargets = options.domainMcpTargets ?? [];
   const csrfToken = generateCsrfToken();
@@ -715,7 +795,11 @@ export function createControlCenterServer(
     // 12. Outbox Pending Approvals Inbox
     if (method === 'GET' && pathname === '/api/outbox/pending') {
       const result = await bridgeClient.listOutbox('pending_approval');
-      sendJson(res, result.status, result.body);
+      sendJson(
+        res,
+        result.status,
+        result.status >= 200 && result.status < 300 ? normalizePendingOutbox(result.body) : result.body,
+      );
       return;
     }
 
@@ -731,7 +815,12 @@ export function createControlCenterServer(
           { statusCode: 400 },
         );
       }
-      const result = await bridgeClient.approveOutbox(outboxId, { stepUp: parsed.data.stepUp });
+      const stepUp = await bindOutboxStepUp(outboxId, parsed.data.stepUp);
+      if (!stepUp.ok) {
+        sendJson(res, stepUp.status, stepUp.body);
+        return;
+      }
+      const result = await bridgeClient.approveOutbox(outboxId, { stepUp: stepUp.stepUp });
       sendJson(res, result.status, result.body);
       return;
     }
