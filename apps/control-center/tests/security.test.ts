@@ -228,6 +228,11 @@ describe('Control Center Loopback BFF Security', () => {
           res.end(JSON.stringify({ status: 'ok', version: '1.2.0' }));
           return;
         }
+        if (req.method === 'POST' && req.url === '/owner/stepup/challenge') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ challengeId: 'chal_1', factorType: 'totp' }));
+          return;
+        }
         if (req.method === 'POST' && req.url === '/owner/outbox/out_1/approve') {
           receivedStepUps.push(body.stepUp);
           res.writeHead(200, { 'content-type': 'application/json' });
@@ -317,7 +322,7 @@ describe('Control Center Loopback BFF Security', () => {
       body: JSON.stringify({ stepUp: { code: '123456' } }),
     });
     expect(approve1.statusCode).toBe(200);
-    expect(receivedStepUps).toEqual([{ code: '123456' }]);
+    expect(receivedStepUps).toEqual([{ challengeId: 'chal_1', code: '123456' }]);
 
     const approve2Missing = await rawHttpRequest({
       port,

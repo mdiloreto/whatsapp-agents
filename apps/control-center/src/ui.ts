@@ -459,6 +459,7 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
           <label for="outbox-stepup">Step-Up Confirmation for Approval (never cached)</label>
           <input id="outbox-stepup" type="password" autocomplete="off" placeholder="Enter step-up code right before clicking Approve" />
           <button type="button" class="btn" id="btn-refresh-outbox">Refresh Pending Queue</button>
+          <div id="outbox-error" class="muted" role="alert"></div>
           <div id="outbox-list" style="margin-top:1rem;"></div>
         </div>
       </section>
@@ -835,11 +836,25 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
       });
 
       // Pending Approvals Inbox
+      function showOutboxError(res) {
+        el('outbox-error').textContent = res.ok ? '' : String(res.data.message || res.data.error || ('Request failed (HTTP ' + res.status + ')'));
+      }
+
+      async function outboxApi(method, path, body) {
+        try {
+          return await api(method, '/api/outbox/' + path, body);
+        } catch {
+          return { ok: false, status: 0, data: { message: 'No answer from the Control Center. An action in progress may still have gone through; refresh the queue to check.' } };
+        }
+      }
+
       async function refreshOutbox() {
-        const res = await api('GET', '/api/outbox/pending');
+        const res = await outboxApi('GET', 'pending');
+        showOutboxError(res);
         const box = el('outbox-list');
         box.textContent = '';
-        const items = Array.isArray(res.data.items) ? res.data.items : (Array.isArray(res.data.outbox) ? res.data.outbox : []);
+        if (!res.ok) return;
+        const items = Array.isArray(res.data.items) ? res.data.items : [];
         if (items.length === 0) {
           const empty = document.createElement('p');
           empty.className = 'muted';
@@ -857,8 +872,13 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
           item.appendChild(badge);
 
           const heading = document.createElement('strong');
-          heading.textContent = 'Target Alias: ' + String(msg.aliasName || msg.aliasId || 'unknown');
+          heading.textContent = 'Target Alias: ' + String(msg.aliasId || 'unknown');
           item.appendChild(heading);
+
+          const action = document.createElement('div');
+          action.className = 'muted';
+          action.textContent = 'Action: ' + String(msg.action || 'unknown');
+          item.appendChild(action);
 
           const reason = document.createElement('div');
           reason.className = 'muted';
@@ -866,7 +886,7 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
           item.appendChild(reason);
 
           const preview = document.createElement('pre');
-          preview.textContent = String(msg.text || msg.preview || '');
+          preview.textContent = String(msg.text || '');
           item.appendChild(preview);
 
           const approveBtn = document.createElement('button');
@@ -874,12 +894,17 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
           approveBtn.className = 'btn primary';
           approveBtn.textContent = 'Approve (Step-Up)';
           approveBtn.addEventListener('click', async () => {
+            approveBtn.disabled = true;
+            rejectBtn.disabled = true;
             const stepUpInput = el('outbox-stepup');
-            await api('POST', '/api/outbox/' + encodeURIComponent(msg.id) + '/approve', {
-              stepUp: { code: stepUpInput.value },
-            });
+            const code = stepUpInput.value;
             stepUpInput.value = '';
+            const res = await outboxApi('POST', encodeURIComponent(msg.id) + '/approve', { stepUp: { code } });
             await refreshOutbox();
+            if (!res.ok) showOutboxError(res);
+            else if (res.data.item && res.data.item.status === 'cancelled') {
+              el('outbox-error').textContent = 'The gateway cancelled this message instead of sending it' + (res.data.item.cancelReason ? ': ' + String(res.data.item.cancelReason) : '.');
+            }
           });
 
           const rejectBtn = document.createElement('button');
@@ -887,8 +912,11 @@ export function renderControlCenterHtml(options: RenderUiOptions): string {
           rejectBtn.className = 'btn danger';
           rejectBtn.textContent = 'Reject & Refund Budget';
           rejectBtn.addEventListener('click', async () => {
-            await api('POST', '/api/outbox/' + encodeURIComponent(msg.id) + '/reject', {});
+            approveBtn.disabled = true;
+            rejectBtn.disabled = true;
+            const res = await outboxApi('POST', encodeURIComponent(msg.id) + '/reject', {});
             await refreshOutbox();
+            if (!res.ok) showOutboxError(res);
           });
 
           item.appendChild(approveBtn);

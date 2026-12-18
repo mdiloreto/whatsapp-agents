@@ -63,6 +63,47 @@ const StrictOwnerMandateCreateBodySchema = z.strictObject({
   stepUp: z.unknown().optional(),
 });
 
+const StrictOwnerStepUpChallengeBodySchema = z.strictObject({
+  operation: z.literal('outbox:approve'),
+  params: z.strictObject({ outboxId: z.string().min(1) }),
+  mode: z.literal('factor'),
+});
+
+const StrictOwnerOutboxApproveBodySchema = z.strictObject({
+  stepUp: z.strictObject({
+    challengeId: z.string().min(1),
+    code: z.string().min(1).optional(),
+    passphrase: z.string().min(1).optional(),
+    webAuthnAssertion: z.unknown().optional(),
+  }),
+});
+
+type MockStepUpFactor = 'totp' | 'passphrase' | 'passkey';
+
+interface MockStepUpControl {
+  factorType: MockStepUpFactor;
+  challengeFailure: boolean;
+}
+
+function mockOutboxItem(
+  outboxId: string,
+  action: string,
+  payloadPreview: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    outboxId,
+    accountId: 'acc_demo',
+    aliasId: 'alias_isp_support',
+    action,
+    status: 'pending_approval',
+    messageId: `msg_${outboxId}`,
+    approvalReason: 'personal_negotiation_mandate_requires_approval',
+    createdAt: '2026-12-10T10:00:00Z',
+    updatedAt: '2026-12-10T10:00:00Z',
+    payloadPreview,
+  };
+}
+
 interface RecordedBridgeCall {
   readonly method: string;
   readonly url: string;
@@ -98,8 +139,11 @@ describe('Control Center End-to-End Workflows', () => {
   async function startMockOwnerBridge(): Promise<{
     readonly url: string;
     readonly calls: RecordedBridgeCall[];
+    readonly stepUp: MockStepUpControl;
   }> {
     const calls: RecordedBridgeCall[] = [];
+    const stepUp: MockStepUpControl = { factorType: 'totp', challengeFailure: false };
+    const challengeBindings = new Map<string, string>();
     let currentSecret = 'obs_mock_session_v1';
     const accounts: {
       id: string;
@@ -364,28 +408,116 @@ describe('Control Center End-to-End Workflows', () => {
           res.end(
             JSON.stringify({
               items: [
-                {
-                  id: 'out_42',
-                  aliasId: 'alias_isp_support',
-                  aliasName: 'Example ISP Support',
+                mockOutboxItem('out_42', 'send:text', {
                   text: 'Hello, can we review my promotional discount? <script>bad</script>',
-                  approvalReason: 'personal_negotiation_mandate_requires_approval',
-                },
+                }),
+                mockOutboxItem('out_43', 'send:media', {
+                  fileName: 'invoice-demo.pdf',
+                  caption: 'March invoice',
+                }),
+                mockOutboxItem('out_44', 'send:menu', {
+                  selectedOptionId: 'opt_yes',
+                  selectedText: 'Yes, proceed',
+                }),
+                mockOutboxItem('out_45', 'send:text', {}),
+                mockOutboxItem('out_46', 'send:text', { text: `${'x'.repeat(253)}...` }),
               ],
             }),
           );
           return;
         }
 
-        if (method === 'POST' && url === '/owner/outbox/out_42/approve') {
+        if (method === 'POST' && url === '/owner/stepup/challenge') {
+          const parsedChallenge = StrictOwnerStepUpChallengeBodySchema.safeParse(body);
+          if (!parsedChallenge.success) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                code: 'ERR_VALIDATION',
+                message: parsedChallenge.error.message,
+                retryable: false,
+              }),
+            );
+            return;
+          }
+          if (stepUp.challengeFailure) {
+            res.writeHead(429, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                code: 'ERR_RATE_LIMITED',
+                message: 'Too many step-up challenges',
+                retryable: true,
+              }),
+            );
+            return;
+          }
+          const challengeId = `chal_${challengeBindings.size + 1}`;
+          challengeBindings.set(challengeId, parsedChallenge.data.params.outboxId);
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ id: 'out_42', status: 'queued_for_delivery' }));
+          res.end(
+            JSON.stringify({
+              challengeId,
+              factorId: 'fac_1',
+              factorType: stepUp.factorType,
+              mode: 'factor',
+              operation: parsedChallenge.data.operation,
+              opHash: 'hash_demo',
+              expiresAt: '2026-12-10T10:05:00Z',
+              maxAttempts: 3,
+            }),
+          );
           return;
         }
 
-        if (method === 'POST' && url === '/owner/outbox/out_42/reject') {
+        const approveOutboxMatch = /^\/owner\/outbox\/([^/]+)\/approve$/.exec(url);
+        if (method === 'POST' && approveOutboxMatch?.[1]) {
+          const parsedApprove = StrictOwnerOutboxApproveBodySchema.safeParse(body);
+          if (!parsedApprove.success) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                code: 'ERR_VALIDATION',
+                message: parsedApprove.error.message,
+                retryable: false,
+              }),
+            );
+            return;
+          }
+          const outboxId = decodeURIComponent(approveOutboxMatch[1]);
+          const factorCredential =
+            stepUp.factorType === 'passphrase'
+              ? parsedApprove.data.stepUp.passphrase
+              : parsedApprove.data.stepUp.code;
+          if (
+            challengeBindings.get(parsedApprove.data.stepUp.challengeId) !== outboxId ||
+            factorCredential === undefined
+          ) {
+            res.writeHead(403, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                code: 'ERR_STEP_UP_REQUIRED',
+                message: 'Step-up challenge does not match this operation',
+                retryable: false,
+              }),
+            );
+            return;
+          }
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ id: 'out_42', status: 'owner_rejected', budgetRefunded: true }));
+          res.end(JSON.stringify({ item: { outboxId, status: 'queued_for_delivery' } }));
+          return;
+        }
+
+        const rejectOutboxMatch = /^\/owner\/outbox\/([^/]+)\/reject$/.exec(url);
+        if (method === 'POST' && rejectOutboxMatch?.[1]) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              item: {
+                outboxId: decodeURIComponent(rejectOutboxMatch[1]),
+                status: 'owner_rejected',
+              },
+            }),
+          );
           return;
         }
 
@@ -399,7 +531,7 @@ describe('Control Center End-to-End Workflows', () => {
       server.listen(0, '127.0.0.1', resolve);
     });
     const port = (server.address() as AddressInfo).port;
-    return { url: `http://127.0.0.1:${port}`, calls };
+    return { url: `http://127.0.0.1:${port}`, calls, stepUp };
   }
 
   async function startMockDomainMcp(): Promise<{
@@ -804,11 +936,11 @@ describe('Control Center End-to-End Workflows', () => {
       stepUp: { code: '111222' },
     });
     expect(approveRes.status).toBe(200);
-    expect(approveRes.json.status).toBe('queued_for_delivery');
+    expect((approveRes.json.item as { status: string }).status).toBe('queued_for_delivery');
 
     const rejectRes = await api('POST', '/api/outbox/out_42/reject', {});
     expect(rejectRes.status).toBe(200);
-    expect(rejectRes.json.status).toBe('owner_rejected');
+    expect((rejectRes.json.item as { status: string }).status).toBe('owner_rejected');
 
     // 7. Read-Only Domain MCP Overview
     const overviewRes = await api('GET', '/api/agents/overview');
@@ -899,6 +1031,162 @@ describe('Control Center End-to-End Workflows', () => {
     });
     expect(i7Fail.status).toBe(400);
     expect(i7Fail.json.code).toBe('ERR_INVARIANT_I7');
+  });
+
+  describe('pending approvals inbox against the gateway contract', () => {
+    async function startPairedApp(): Promise<{
+      readonly bridge: Awaited<ReturnType<typeof startMockOwnerBridge>>;
+      readonly api: (
+        method: string,
+        route: string,
+        body?: unknown,
+      ) => Promise<{ status: number; json: Record<string, unknown> }>;
+    }> {
+      const bridge = await startMockOwnerBridge();
+      const cc = createControlCenterServer({ host: '127.0.0.1', port: 0, bridgeUrl: bridge.url });
+      controlCenters.push(cc);
+      const { url } = await cc.start();
+      const api = async (method: string, route: string, body?: unknown) => {
+        const headers: Record<string, string> = { accept: 'application/json' };
+        if (method !== 'GET') headers['x-csrf-token'] = cc.csrfToken;
+        if (body !== undefined) headers['content-type'] = 'application/json';
+        const res = await fetch(`${url}${route}`, {
+          method,
+          headers,
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+        return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+      };
+      const paired = await api('POST', '/api/bridge/pair', { pairingSecret: 'obp_valid_secret' });
+      expect(paired.status).toBe(200);
+      return { bridge, api };
+    }
+
+    const callsTo = (bridge: { readonly calls: RecordedBridgeCall[] }, pattern: RegExp) =>
+      bridge.calls.filter((c) => c.method === 'POST' && pattern.test(c.url));
+
+    it('maps gateway items so text, media, menu and empty previews are all readable', async () => {
+      const { api } = await startPairedApp();
+      const res = await api('GET', '/api/outbox/pending');
+      expect(res.status).toBe(200);
+      const reason = 'personal_negotiation_mandate_requires_approval';
+      const base = { aliasId: 'alias_isp_support', approvalReason: reason };
+      expect(res.json.items).toEqual([
+        {
+          ...base,
+          id: 'out_42',
+          action: 'send:text',
+          text: 'Hello, can we review my promotional discount? <script>bad</script>',
+        },
+        {
+          ...base,
+          id: 'out_43',
+          action: 'send:media',
+          text: 'File: invoice-demo.pdf\nCaption: March invoice',
+        },
+        {
+          ...base,
+          id: 'out_44',
+          action: 'send:menu',
+          text: 'Option: opt_yes\nLabel: Yes, proceed',
+        },
+        { ...base, id: 'out_45', action: 'send:text', text: '[no preview available]' },
+        {
+          ...base,
+          id: 'out_46',
+          action: 'send:text',
+          text: `${'x'.repeat(253)}...\n[this preview may be cut; the full content is what gets approved]`,
+        },
+      ]);
+    });
+
+    it('approves with a TOTP code bound to the item through a fresh challenge', async () => {
+      const { bridge, api } = await startPairedApp();
+      const res = await api('POST', '/api/outbox/out_44/approve', { stepUp: { code: '111222' } });
+      expect(res.status).toBe(200);
+      expect((res.json.item as { status: string }).status).toBe('queued_for_delivery');
+
+      const challenges = callsTo(bridge, /^\/owner\/stepup\/challenge$/);
+      expect(challenges.map((c) => c.body)).toEqual([
+        { operation: 'outbox:approve', params: { outboxId: 'out_44' }, mode: 'factor' },
+      ]);
+      const approvals = callsTo(bridge, /^\/owner\/outbox\/out_44\/approve$/);
+      expect(approvals.map((c) => c.body)).toEqual([
+        { stepUp: { challengeId: 'chal_1', code: '111222' } },
+      ]);
+    });
+
+    it('sends the typed credential as passphrase when the gateway picks the passphrase factor', async () => {
+      const { bridge, api } = await startPairedApp();
+      bridge.stepUp.factorType = 'passphrase';
+      const res = await api('POST', '/api/outbox/out_43/approve', {
+        stepUp: { code: 'synthetic passphrase value' },
+      });
+      expect(res.status).toBe(200);
+      const approvals = callsTo(bridge, /^\/owner\/outbox\/out_43\/approve$/);
+      expect(approvals.map((c) => c.body)).toEqual([
+        { stepUp: { challengeId: 'chal_1', passphrase: 'synthetic passphrase value' } },
+      ]);
+    });
+
+    it('refuses a passkey factor without calling approve', async () => {
+      const { bridge, api } = await startPairedApp();
+      bridge.stepUp.factorType = 'passkey';
+      const res = await api('POST', '/api/outbox/out_42/approve', { stepUp: { code: '111222' } });
+      expect(res.status).toBe(403);
+      expect(res.json.code).toBe('ERR_POLICY_DENIED');
+      expect(String(res.json.error)).toContain('passkey');
+      expect(String(res.json.error)).toContain('wa-owner outbox approve out_42 --wait-passkey');
+      expect(callsTo(bridge, /\/approve$/)).toHaveLength(0);
+    });
+
+    it('passes a failed challenge through without calling approve', async () => {
+      const { bridge, api } = await startPairedApp();
+      bridge.stepUp.challengeFailure = true;
+      const res = await api('POST', '/api/outbox/out_42/approve', { stepUp: { code: '111222' } });
+      expect(res.status).toBe(429);
+      expect(res.json).toEqual({
+        code: 'ERR_RATE_LIMITED',
+        message: 'Too many step-up challenges',
+        retryable: true,
+      });
+      expect(callsTo(bridge, /\/approve$/)).toHaveLength(0);
+    });
+
+    it('forwards a caller-supplied challengeId unchanged and creates no challenge', async () => {
+      const { bridge, api } = await startPairedApp();
+      const stepUp = { challengeId: 'chal_external', code: '111222' };
+      await api('POST', '/api/outbox/out_42/approve', { stepUp });
+      expect(callsTo(bridge, /^\/owner\/stepup\/challenge$/)).toHaveLength(0);
+      expect(callsTo(bridge, /^\/owner\/outbox\/out_42\/approve$/).map((c) => c.body)).toEqual([
+        { stepUp },
+      ]);
+    });
+
+    it('still requires a non-empty step-up credential before contacting the gateway', async () => {
+      const { bridge, api } = await startPairedApp();
+      const res = await api('POST', '/api/outbox/out_42/approve', { stepUp: { code: '  ' } });
+      expect(res.status).toBe(400);
+      expect(callsTo(bridge, /^\/owner\/stepup\/challenge$/)).toHaveLength(0);
+      expect(callsTo(bridge, /\/approve$/)).toHaveLength(0);
+    });
+
+    it('refuses a step-up object without a usable credential before creating a challenge', async () => {
+      const { bridge, api } = await startPairedApp();
+      const res = await api('POST', '/api/outbox/out_42/approve', { stepUp: { unknownKey: 'abc' } });
+      expect(res.status).toBe(400);
+      expect(callsTo(bridge, /^\/owner\/stepup\/challenge$/)).toHaveLength(0);
+      expect(callsTo(bridge, /\/approve$/)).toHaveLength(0);
+    });
+
+    it('rejects using the mapped item id', async () => {
+      const { bridge, api } = await startPairedApp();
+      const pending = await api('GET', '/api/outbox/pending');
+      const first = (pending.json.items as { id: string }[])[0];
+      const res = await api('POST', `/api/outbox/${String(first?.id)}/reject`, {});
+      expect(res.status).toBe(200);
+      expect(callsTo(bridge, /^\/owner\/outbox\/out_42\/reject$/)).toHaveLength(1);
+    });
   });
 
   it('preserves explicit expiresAt verbatim for step-up opHash binding and rejects timestamps outside preset TTL window', () => {
