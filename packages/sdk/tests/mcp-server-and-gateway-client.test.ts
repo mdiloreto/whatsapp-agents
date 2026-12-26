@@ -205,6 +205,7 @@ async function startFakeGatewayMcpServer(
               fields: {
                 untrusted: true,
                 text: { untrusted: true, value: 'Choose an option', truncated: false },
+                directText: true,
                 truncated: false,
               },
               menuOptions: {
@@ -423,6 +424,7 @@ describe('packages/sdk — V1.1/V1.2 capability gate, GatewayMcpClient & hardene
       });
       expect(waitRes.messages).toHaveLength(1);
       expect(waitRes.messages[0]?.origin).toBe('device');
+      expect(waitRes.messages[0]?.fields.directText).toBe(true);
       expect(waitRes.messages[0]?.menuOptions).toEqual({
         untrusted: true,
         menuKind: 'list',
