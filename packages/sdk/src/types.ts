@@ -159,6 +159,7 @@ export const UntrustedInboundFieldsSchema = z.strictObject({
   vcard: GatewayUntrustedTextFieldSchema.optional(),
   locationName: GatewayUntrustedTextFieldSchema.optional(),
   reaction: GatewayUntrustedTextFieldSchema.optional(),
+  directText: z.literal(true).optional(),
   truncated: z.boolean(),
 });
 export type UntrustedInboundFields = z.infer<typeof UntrustedInboundFieldsSchema>;
